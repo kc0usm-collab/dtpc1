@@ -41,3 +41,22 @@ speech-dispatcher at the package's module and configuration folders.
 ## Author
 
 Brandon Hennis.
+
+## License
+
+The code in this repository is by Brandon Hennis, and is released under the
+GNU General Public License, version 3 (see LICENSE).
+
+These parts in it are other people's, under their own terms:
+
+- The Unicorn emulator, version 2.1.4: its library (libunicorn.so.2) and its
+  Python bindings, in dtpc1/synthDrivers/_dtpc1/lib/x64/unicorn. By the
+  Unicorn Engine team, under the GNU General Public License, version 2 (see
+  COPYING beside them). Its source: https://github.com/unicorn-engine/unicorn,
+  tag 2.1.4.
+- libatomic.so.1, beside the Unicorn library: part of GCC, under the GNU
+  General Public License, version 3, with the GCC Runtime Library Exception.
+  Its source: https://gcc.gnu.org.
+- The DECtalk PC card's ROMs and the DECtalk PC software releases (the rom
+  and fw folders in _dtpc1) are DIGITAL's. They are not covered by these
+  licenses.
