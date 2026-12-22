@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DECtalk PC1</title>
+</head>
+<body>
+<h1>DECtalk PC1</h1>
+
+<p>This add-on is a DECtalk PC card. Not a copy of one and not a library that
+sounds like one: an 80C186 running the card's own 1991 boot ROM, a megabyte of
+card memory, and the TMS320C15 speech processor whose mask ROM turns speech
+parameters into sound. Sixteen releases of DIGITAL's DECtalk PC software were
+downloaded onto that emulated board once, by the vendor's own DT_CONF, DT_DRIV
+and DT_LOAD, and frozen; choosing a firmware in the settings restores one of
+those images in a few milliseconds.</p>
+
+<p>Text is spoken the way it was in 1992. Characters go through the card's slot
+one at a time; the kernel's letter-to-sound rules, its 15,000-entry dictionary
+and its phoneme module turn them into speech parameters; and the speech
+processor renders them at 10 kHz.</p>
+
+<h2>Firmware</h2>
+
+<p>The <strong>Firmware</strong> setting is in the Voice Settings dialog and in
+the settings ring, so it can be changed with NVDA+control+left and right like
+rate or pitch. Each release is a complete DECtalk PC software kit and they do
+not all sound alike -- the dictionary, the letter-to-sound rules and the
+phoneme module all changed between them.</p>
+
+<ul>
+<li>4.0 (November 1992), 4.1 (January 1993) and 4.1C (March 1993)</li>
+<li>4.2B (January 1995) and 4.2BB (October 1995)</li>
+<li>4.2C (September 1996) and 4.2CD (November 1996)</li>
+<li>4.5 US English, with the ordinary dictionary or the news dictionary</li>
+<li>4.6 US English, with the ordinary dictionary or the news dictionary</li>
+<li>4.6 British English</li>
+<li>4.6 Spanish, Latin American Spanish (ordinary and news), and German</li>
+</ul>
+
+<p>The 1992 and 1993 releases are worth hearing: 4.0's dictionary and
+letter-to-sound rules are noticeably older than 4.2's, and its LTS module
+alone is a quarter of a megabyte.</p>
+
+<h2>Voices and parameters</h2>
+
+<p>All nine DECtalk speakers are here -- Paul, Betty, Harry, Frank, Dennis,
+Kit, Ursula, Rita and Wendy -- and so is everything behind them. The Voice
+Settings dialog carries the thirty-one <code>[:dv]</code> parameters: head
+size, average pitch, pitch range, assertiveness, quickness, smoothness,
+richness, breathiness, laryngealization, baseline fall, hat rise, stress rise,
+the fourth and fifth formants and their bandwidths, and the seven gains.
+Changing speaker moves every one of them to that speaker's own values, and only
+a parameter you have moved is ever sent to the board, so the module's own
+definition of a voice stays in force until you overrule it.</p>
+
+<p>The rest of DECtalk's command set is there as well: comma and period pause
+lengths, the pitch rise on capital letters, punctuation level, say mode, maths
+mode, European number format, proper-name pronunciation, citation forms, and
+phonemic spelling in square brackets.</p>
+
+<p>Rate covers 75 to 450 words per minute; <strong>Rate boost</strong> opens
+the rest of DECtalk's range, up to 650.</p>
+
+<p>Volume is applied to the samples here rather than through the module's
+<code>[:volume]</code> command, because that command drives a gain on the
+card's audio output, after the converter, and so does not appear in the
+samples at all.</p>
+
+<h2>What it does not do</h2>
+
+<p>DECtalk's start-up message -- "DECtalk PC version 4 point 2 C is
+running" -- comes from DTSTART.EXE, a separate program whose only job is to
+send that sentence. It is never run. The board says nothing until NVDA asks it
+to.</p>
+
+<p>The card's digitised-sound channel, its dial-tone generator and its user
+dictionary loader are not exposed.</p>
+
+<h2>On Linda</h2>
+
+<p>This build runs in Linda on Linux. It carries the Linux build of the
+Unicorn emulator, which the card's 80C186 runs on, next to the libatomic it
+needs, so it does not depend on anything else installed.</p>
+
+<p>It is made to answer quickly:</p>
+<ul>
+<li>The card calls Unicorn directly for the work it does hundreds of times a
+sentence, so it starts speaking in about half the time.</li>
+<li>When the synthesizer starts, it runs the card once to nobody, so the first
+thing Linda says does not pay for warming the emulator up.</li>
+<li>A capital letter at a raised pitch is a voice of its own, built once and
+then switched to in a few milliseconds. Before, every capital letter and the
+letter after it took over half a second. The capital-letter voice is built
+while nothing is being said, and gives way at once to anything that is.</li>
+<li>Every speaker and pitch it builds is kept on disk, in
+~/.cache/dtpc1/voices, so it is only ever slow the very first time. At most 64
+are kept, about a quarter of a megabyte each.</li>
+</ul>
+
+<p>The sound is exactly what it was: every firmware release was checked sample
+for sample against the 0.8.1 add-on after each of these changes.</p>
+
+<h2>Notes</h2>
+
+<p>The speech processor is modelled rather than interpreted, because
+interpreting five million of its instructions per second of audio is about a
+hundred times too slow to speak with. The model is checked sample for sample
+against an interpreter of the same ROM, on a real parameter stream, every time
+the add-on is built; if a single sample differed the build would stop.</p>
+
+<p>Cancelling speech restores the board to the state the firmware load left it
+in. That takes about six milliseconds and cannot leave the module wedged, which
+its own flush command can.</p>
+
+<p>&copy; the DECtalk PC firmware and ROMs remain the property of their
+owners. This add-on contains no DECtalk source code.</p>
+</body>
+</html>

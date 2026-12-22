@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""DECtalk PC as a speech-dispatcher output module, one firmware per module.
+
+The card is the one in the DECtalk PC1 add-on for Linda -- its 80C186, boot
+ROM and speech processor, with the same _dtpc1 package -- so a fix to the card
+is a fix to both.  Which release this module is comes from its configuration
+file, the first argument speech-dispatcher gives it:
+
+    DtpcFirmware "46_us"
+
+Responsiveness is the point, and it comes from four things:
+
+  * One process for the whole session.  The card is never started per
+    phrase, the way the generic module starts a program per phrase.
+  * Audio goes to the server as it is made, a speech frame at a time to begin
+    with, and the server streams it into one sound.  Nothing waits for the
+    end of the phrase.
+  * A stop is a restore of a frozen board between two slices of 186 time,
+    well under a millisecond after it is asked for, and the server is told at
+    once so it can send the next phrase.
+  * A speaker or pitch is set up once and frozen, so going back to it costs a
+    restore instead of the half second the board spends rebuilding a voice.
+
+speech-dispatcher starts every module it knows about when it starts, so the
+card is not loaded until this module is first asked to speak: about a tenth
+of a second once, instead of forty megabytes for every release all the time.
+
+The protocol is the one in speech-dispatcher's src/modules/module_process.c.
+"""
+
+import os
+import re
+import sys
+import threading
+import time
+from collections import OrderedDict
+from html import unescape
+from queue import Queue
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _cand in (os.environ.get("DTPC1_LIB"), HERE,
+              os.path.join(HERE, "..", "share", "dtpc1-speechd")):
+    if _cand and os.path.isdir(os.path.join(_cand, "_dtpc1")):
+        sys.path.insert(0, os.path.abspath(_cand))
+        break
+
+from _dtpc1 import voices as VO     # noqa: E402  (no Unicorn: cheap at start)
+
+FIRMWARE_LANGUAGE = {
+    "46_uk": "en-GB",
+    "46_sp": "es-ES",
+    "46_la": "es-MX",
+    "46_nws_la": "es-MX",
+    "46_gr": "de-DE",
+}
+# speech-dispatcher's voice types, for clients that ask by kind not by name.
+VOICE_TYPE = {
+    "male1": "paul", "male2": "harry", "male3": "frank",
+    "female1": "betty", "female2": "ursula", "female3": "wendy",
+    "child_male": "dennis", "child_female": "kit",
+}
+PUNCT = {"none": "none", "some": "some", "most": "some", "all": "all"}
+# Frozen boards kept, one per speaker and pitch.  A megabyte apiece.  Orca
+# raises the pitch for capitals, so a speaker usually needs two.
+REST_CACHE = 16
+WARM_UP_TEXT = "Testing the board, one, two, three."
+VT = "\x0b"
+
+# --------------------------------------------------------------------- output
+_out = sys.stdout.buffer
+_out_lock = threading.Lock()
+
+
+def send(*lines):
+    """Write whole protocol lines in one go, never interleaved."""
+    data = "".join(line + "\n" for line in lines).encode("utf-8", "replace")
+    with _out_lock:
+        _out.write(data)
+        _out.flush()
+
+
+def send_locked(*lines):
+    """send() for a caller that already holds _out_lock."""
+    _out.write("".join(line + "\n" for line in lines).encode("utf-8", "replace"))
+    _out.flush()
+
+
+def audio_message(pcm, rate):
+    """A 705 block: 16-bit little-endian mono, HDLC-escaped as the server
+    expects -- 7Dh and newline each become 7Dh and the byte with bit 5
+    flipped."""
+    body = pcm.replace(b"\x7d", b"\x7d\x5d").replace(b"\n", b"\x7d\x2a")
+    return (b"705-bits=16\n705-num_channels=1\n705-sample_rate=%d\n"
+            b"705-num_samples=%d\n705-big_endian=0\n705-AUDIO\x00"
+            % (rate, len(pcm) // 2)) + body + b"\n705 AUDIO\n"
+
+
+def log(msg):
+    try:
+        sys.stderr.write("sd_dtpc1: %s\n" % msg)
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------- SSML
+_TAG = re.compile(r"<[^>]*>")
+_MARK = re.compile(r"""<mark\s+name\s*=\s*(?:"([^"]*)"|'([^']*)')\s*/?>""", re.I)
+
+
+def parse_ssml(data):
+    """[(text, [marks after it])] from what the server sends.
+
+    The server wraps every message in <speak> and puts <mark/> where a client
+    asked for an index.  Everything but marks is dropped, and entities are
+    turned back into characters.
+    """
+    segments = []
+    pos = 0
+    for m in _MARK.finditer(data):
+        text = unescape(_TAG.sub("", data[pos:m.start()]))
+        name = m.group(1) if m.group(1) is not None else m.group(2)
+        if segments and not text.strip():
+            segments[-1][1].append(name)
+        else:
+            segments.append([text, [name]])
+        pos = m.end()
+    tail = unescape(_TAG.sub("", data[pos:]))
+    if tail.strip() or not segments:
+        segments.append([tail, []])
+    return segments
+
+
+def dectalk_text(text):
+    """Text that DECtalk reads as text: "[:" would open a command, and the
+    board takes Latin-1."""
+    text = " ".join(text.split()).translate(_PLAIN)
+    if any(ord(c) > 255 for c in text):
+        text = "".join(c if ord(c) < 256 else _latin(c) for c in text)
+    return text.replace("[:", "[ :")
+
+
+_PLAIN = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2032": "'",
+    "\u2013": "-", "\u2014": " - ", "\u2212": "-", "\u2026": "...",
+    "\u00a0": " ", "\u2022": " ", "\u20ac": " euro ",
+})
+
+
+def _latin(c):
+    """Something the board can read for a character it has no code for:
+    its accented letters keep their letter, anything else is left out."""
+    import unicodedata
+    base = unicodedata.normalize("NFKD", c).encode("latin1", "ignore")
+    return base.decode("latin1") or " "
+
+
+# -------------------------------------------------------------------- module
+class Module(object):
+    def __init__(self, firmware):
+        self.firmware = firmware
+        self.settings = {}
+        self.engine = None
+        self.E = None
+        self.lock = threading.Lock()        # guards gen and speaking
+        self.gen = 0
+        self.speaking = False
+        self.speaking_gen = None
+        self.pause_asked = False
+        self.jobs = Queue()
+        self.rest = OrderedDict()
+        self.rest_key = None
+        self.board = {}
+        self.dirty = False
+        self.worker = threading.Thread(target=self.run, name="dtpc1 render",
+                                       daemon=True)
+        self.worker.start()
+
+    # ---------------------------------------------------------- the card
+    def load(self):
+        if self.engine is not None:
+            return
+        t0 = time.time()
+        from _dtpc1 import engine as E
+        self.E = E
+        files = E.firmware_files()
+        if self.firmware not in files:
+            raise RuntimeError("no firmware %r" % self.firmware)
+        engine = E.Engine()
+        engine.load(self.firmware, files)
+        self.engine = engine
+        self.board = self.rested(())
+        log("%s loaded in %.0f ms" % (self.firmware, (time.time() - t0) * 1000))
+
+    @staticmethod
+    def rested(setup):
+        rested = {
+            "rate": "[:rate %d]" % VO.RATE_DEFAULT,
+            "punct": "[:punct %s]" % VO.DEFAULT_PUNCT,
+            "spell": "[:mode spell off]",
+        }
+        rested.update(setup)
+        return rested
+
+    # ---------------------------------------------------------- settings
+    def speaker(self, s):
+        name = (s.get("synthesis_voice") or "").strip().lower()
+        if name in VO.SPEAKER_CODE:
+            return name
+        kind = (s.get("voice") or "").strip().lower()
+        return VOICE_TYPE.get(kind, VO.DEFAULT_VOICE)
+
+    @staticmethod
+    def position(s, key):
+        """speech-dispatcher's -100..100 as 0..100, 50 in the middle."""
+        try:
+            v = int(s.get(key, 0))
+        except ValueError:
+            v = 0
+        return max(0, min(100, (v + 100) // 2))
+
+    @staticmethod
+    def slide(voice, code, lo, hi, p):
+        centre = VO.DV_DEFAULTS.get(voice, VO.DV_DEFAULTS["paul"])[code]
+        if p >= 50:
+            return int(round(centre + (hi - centre) * (p - 50) / 50.0))
+        return int(round(lo + (centre - lo) * p / 50.0))
+
+    def voice_setup(self, s):
+        """The costly commands: the speaker and his or her pitch."""
+        voice = self.speaker(s)
+        setup = [("voice", "[:n%s]" % VO.SPEAKER_CODE[voice])]
+        base = VO.DV_DEFAULTS.get(voice, VO.DV_DEFAULTS["paul"])
+        for key, code, sid in (("pitch", "ap", "dvAveragePitch"),
+                               ("pitch_range", "pr", "dvPitchRange")):
+            _id, _code, _label, lo, hi = VO.DV_BY_ID[sid]
+            value = self.slide(voice, code, lo, hi, self.position(s, key))
+            if value != base[code]:
+                setup.append((sid, "[:dv %s %d]" % (code, value)))
+        return tuple(setup)
+
+    def wpm(self, s):
+        """-100..100 over 75 to 650 words a minute, DECtalk's 180 at 0."""
+        p = self.position(s, "rate")
+        if p >= 50:
+            return int(round(VO.RATE_DEFAULT
+                             + (VO.RATE_BOOST_MAX - VO.RATE_DEFAULT)
+                             * (p - 50) / 50.0))
+        return int(round(VO.RATE_MIN
+                         + (VO.RATE_DEFAULT - VO.RATE_MIN) * p / 50.0))
+
+    def prefix(self, s, spelling):
+        want = OrderedDict()
+        want["rate"] = "[:rate %d]" % self.wpm(s)
+        want["punct"] = "[:punct %s]" % PUNCT.get(
+            (s.get("punctuation_mode") or "").lower(), VO.DEFAULT_PUNCT)
+        spell = spelling or (s.get("spelling_mode") or "").lower() == "on"
+        want["spell"] = "[:mode spell %s]" % ("on" if spell else "off")
+        parts = []
+        for key, command in want.items():
+            if self.board.get(key) != command:
+                parts.append(command)
+                self.board[key] = command
+        return "".join(parts)
+
+    @staticmethod
+    def volume(s):
+        try:
+            v = int(s.get("volume", 0))
+        except ValueError:
+            v = 0
+        return max(0.0, min(1.0, (v + 100) / 100.0))
+
+    def ready(self, setup, abort=None):
+        """Put the board on the frozen image for this speaker and pitch.
+
+        False if setting a new speaker up was abandoned because `abort` said
+        so; half a second of the board rebuilding its voice block is far too
+        long to keep the server waiting for a stop.
+        """
+        key = setup
+        if key != self.rest_key:
+            state = self.rest.get(key)
+            if state is None and setup == (("voice", "[:np]"),):
+                state = self.engine.base_state()
+            if state is None:
+                state = self.engine.bake("".join(c for _k, c in setup),
+                                         abort=abort)
+                if state is None:
+                    return False
+                self.rest[key] = state
+                while len(self.rest) > REST_CACHE:
+                    self.rest.popitem(last=False)
+            elif key in self.rest:
+                self.rest.move_to_end(key)
+            self.engine.rest_at(state)
+            self.rest_key = key
+            self.board = self.rested(setup)
+            self.dirty = False
+        elif self.dirty:
+            self.engine.reset()
+            self.board = self.rested(setup)
+            self.dirty = False
+        return True
+
+    # ----------------------------------------------------------- protocol
+    def speak(self, kind, data):
+        if not data.strip() and kind != "SOUND_ICON":
+            send("301 ERROR CANT SPEAK")
+            return
+        with _out_lock:
+            send_locked("200 OK SPEAKING", "701 BEGIN")
+            with self.lock:
+                self.gen += 1
+                self.speaking = True
+                self.speaking_gen = self.gen
+                self.pause_asked = False
+                gen = self.gen
+        self.jobs.put((gen, kind, data, dict(self.settings)))
+
+    def stop(self, pause=False):
+        with self.lock:
+            if self.speaking:
+                self.gen += 1
+                self.pause_asked = pause
+
+    def finish(self, gen, stopped_kind=None):
+        """Exactly one of END, STOP or PAUSE per message, and only while the
+        server is still waiting for it."""
+        with _out_lock:
+            with self.lock:
+                if not self.speaking or self.speaking_gen != gen:
+                    return
+                if gen == self.gen:
+                    send_locked("702 END")
+                else:
+                    send_locked("704 PAUSE" if self.pause_asked else "703 STOP")
+                self.speaking = False
+
+    def stale(self, gen):
+        return self.gen != gen
+
+    # ---------------------------------------------------------- rendering
+    def run(self):
+        while True:
+            gen, kind, data, s = self.jobs.get()
+            if kind == "QUIT":
+                return
+            try:
+                self.render(gen, kind, data, s)
+            except Exception as e:
+                log("synthesis failed: %r" % (e,))
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+                self.dirty = True
+            self.finish(gen)
+            if self.engine is not None and self.jobs.empty() and self.dirty:
+                # A stopped board is put back while nothing is waiting, not
+                # in front of the next phrase.
+                try:
+                    self.ready(self.voice_setup(s),
+                               abort=lambda: not self.jobs.empty())
+                except Exception:
+                    pass
+
+    def render(self, gen, kind, data, s):
+        if self.stale(gen):
+            return
+        if kind == "SOUND_ICON":
+            return
+        self.load()
+        E = self.E
+        spelling = False
+        if kind == "CHAR":
+            segments = [[data if data != "space" else " ", []]]
+            spelling = True
+        elif kind == "KEY":
+            segments = [[data.replace("_", " "), []]]
+        else:
+            segments = parse_ssml(data)
+        abort = lambda: self.gen != gen     # noqa: E731
+        if not self.ready(self.voice_setup(s), abort=abort):
+            return
+        scale = self.volume(s)
+        rate = E.SAMPLE_RATE
+        for text, marks in segments:
+            if self.stale(gen):
+                return
+            text = dectalk_text(text)
+            if text:
+                payload = self.prefix(s, spelling) + text + VT
+                self.dirty = True
+                for pcm in self.engine.speak(payload, abort=abort):
+                    if scale < 0.999:
+                        pcm = scaled(pcm, scale)
+                    msg = audio_message(pcm, rate)
+                    with _out_lock:
+                        if self.stale(gen):
+                            return
+                        _out.write(msg)
+                        _out.flush()
+                if self.stale(gen):
+                    return
+                # Finished cleanly: the board is where the prefix left it.
+                self.dirty = False
+            for name in marks:
+                with _out_lock:
+                    if self.stale(gen):
+                        return
+                    send_locked("700-%s" % name, "700 INDEX MARK")
+
+
+def scaled(pcm, factor):
+    import array
+    a = array.array("h")
+    a.frombytes(pcm)
+    return array.array("h", (int(v * factor) for v in a)).tobytes()
+
+
+# ------------------------------------------------------------- configuration
+def read_config(path):
+    firmware = None
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split(None, 1)
+                    if parts[0] == "DtpcFirmware" and len(parts) == 2:
+                        firmware = parts[1].strip().strip('"')
+        except OSError as e:
+            log("cannot read %s: %s" % (path, e))
+    return firmware or os.environ.get("DTPC1_FIRMWARE") or VO.DEFAULT_FIRMWARE
+
+
+def voices_for(firmware):
+    lang = FIRMWARE_LANGUAGE.get(firmware, "en-US")
+    return ["%s\t%s\tnone" % (label, lang) for _n, label, _c in VO.SPEAKERS]
+
+
+# ---------------------------------------------------------------- main loop
+def read_block(inp):
+    """Lines up to a lone ".", with the leading dot of dot-stuffed lines
+    removed.  None at end of input."""
+    lines = []
+    while True:
+        raw = inp.readline()
+        if not raw:
+            return None
+        line = raw.decode("utf-8", "replace")
+        if line == ".\n":
+            return lines
+        if line.startswith("."):
+            line = line[1:]
+        lines.append(line)
+
+
+def main(argv):
+    firmware = read_config(argv[1] if len(argv) > 1 else None)
+    inp = sys.stdin.buffer
+    line = inp.readline()
+    if line != b"INIT\n":
+        log("server did not start with INIT")
+        return 3
+    ok = os.path.isfile(os.path.join(os.path.dirname(VO.__file__), "fw",
+                                     firmware + ".fw"))
+    if not ok:
+        send("399-DECtalk PC firmware %s is not installed" % firmware,
+             "399 ERR CANT INIT MODULE")
+        return 1
+    module = Module(firmware)
+    send("299-DECtalk PC %s" % VO.FIRMWARE_LABEL.get(firmware, firmware),
+         "299 OK LOADED SUCCESSFULLY")
+    speak_kinds = {"SPEAK": "TEXT", "CHAR": "CHAR", "KEY": "KEY",
+                   "SOUND_ICON": "SOUND_ICON"}
+    while True:
+        raw = inp.readline()
+        if not raw:
+            return 1
+        cmd = raw.decode("utf-8", "replace").rstrip("\n")
+        if cmd in speak_kinds:
+            send("202 OK RECEIVING MESSAGE")
+            lines = read_block(inp)
+            if lines is None:
+                return 1
+            data = "".join(lines)
+            if data.endswith("\n"):
+                data = data[:-1]
+            module.speak(speak_kinds[cmd], data)
+        elif cmd == "STOP":
+            module.stop()
+        elif cmd == "PAUSE":
+            module.stop(pause=True)
+        elif cmd.startswith("LIST VOICES"):
+            send(*(["200-" + v for v in voices_for(firmware)]
+                   + ["200 OK VOICE LIST SENT"]))
+        elif cmd in ("SET", "AUDIO", "LOGLEVEL"):
+            send("%d OK RECEIVING %sSETTINGS"
+                 % (203 if cmd == "SET" else 207,
+                    "" if cmd == "SET" else cmd + " "))
+            lines = read_block(inp)
+            if lines is None:
+                return 1
+            bad = False
+            for l in lines:
+                var, sep, val = l.rstrip("\n").partition("=")
+                if not sep:
+                    bad = True
+                    continue
+                if cmd == "SET":
+                    module.settings[var] = val
+                elif cmd == "AUDIO":
+                    if var == "audio_output_method" and val != "server":
+                        bad = True
+            if bad:
+                send("303 ERROR INVALID PARAMETER OR VALUE")
+            elif cmd == "SET":
+                send("203 OK SETTINGS RECEIVED")
+            elif cmd == "AUDIO":
+                send("203 OK AUDIO INITIALIZED")
+            else:
+                send("203 OK LOGLEVEL SET")
+        elif cmd.startswith("DEBUG"):
+            send("200 OK DEBUGGING %s" % ("ON" if " ON" in cmd else "OFF"))
+        elif cmd == "QUIT":
+            module.stop()
+            module.jobs.put((0, "QUIT", None, None))
+            send("210 OK QUIT")
+            return 0
+        else:
+            send("300 ERR UNKNOWN COMMAND")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
