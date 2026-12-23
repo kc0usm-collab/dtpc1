@@ -58,5 +58,8 @@ These parts in it are other people's, under their own terms:
   General Public License, version 3, with the GCC Runtime Library Exception.
   Its source: https://gcc.gnu.org.
 - The DECtalk PC card's ROMs and the DECtalk PC software releases (the rom
-  and fw folders in _dtpc1) are DIGITAL's. They are not covered by these
-  licenses.
+  and fw folders in _dtpc1) are DIGITAL's. DIGITAL gave permission to use
+  them free of charge, as long as they are not sold and nothing is done with
+  them for money. They are included here on those terms, and are not
+  covered by the licenses above: whoever passes them on must keep to the
+  same terms.
