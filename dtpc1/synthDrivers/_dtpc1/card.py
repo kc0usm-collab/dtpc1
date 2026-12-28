@@ -65,6 +65,10 @@ P_PCS4 = 0x600
 P_BULK = 0x680
 P_CTRL = 0x700
 
+# A frame of speech on its way to the speech processor: its kind, which is 0,
+# and seventeen parameters.
+FRAME_WORDS = 18
+
 REGS = (UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
         UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP, UC_X86_REG_SP,
         UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS,
@@ -137,6 +141,9 @@ class Card(object):
         # a release that keeps up and one that spends its time in a wait loop.
         self.slices = 0
         self.slices_full = 0
+        # Speech frames handed to the speech processor, for whoever wants to
+        # know where in the sound something happened: each makes 64 samples.
+        self.frames = 0
 
         self.uc.hook_add(UC_HOOK_INSN, self._in, None, 1, 0, UC_X86_INS_IN)
         self.uc.hook_add(UC_HOOK_INSN, self._out, None, 1, 0, UC_X86_INS_OUT)
@@ -413,6 +420,7 @@ class Card(object):
         for i, ch in self._out_channel(P_DSP):
             word = ch["con"] & 1
             n = 0
+            kind = None
             while ch["tc"] and (ch["con"] & 0x0002):
                 src = ch["src"] & 0xFFFFF
                 if word:
@@ -422,11 +430,15 @@ class Card(object):
                     v = self.uc.mem_read(src, 1)[0]
                 if self.dsp is not None:
                     self.dsp.write(v)
+                if not n:
+                    kind = v
                 self._advance_src(ch, 2 if word else 1)
                 ch["tc"] = (ch["tc"] - 1) & 0xFFFF
                 n += 1
                 if n > 0x20000:
                     break
+            if n == FRAME_WORDS and kind == 0:
+                self.frames += 1
             self._finish(i, ch)
             return n
         return 0

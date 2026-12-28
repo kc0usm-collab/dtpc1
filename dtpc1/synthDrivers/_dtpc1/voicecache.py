@@ -26,8 +26,10 @@ import os
 import tempfile
 import zlib
 
-# Bump when what Card.save or TMS.save returns changes shape.
-FORMAT = 1
+# Bump when what Card.save or TMS.save returns changes shape, and when
+# Engine.image changes the program it loads: a kept board carries the program
+# it was built with.  (2: the voicing level in the German and Spanish releases.)
+FORMAT = 2
 MAX_FILES = 64
 SUFFIX = ".voice"
 

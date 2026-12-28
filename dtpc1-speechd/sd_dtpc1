@@ -22,6 +22,12 @@ Responsiveness is the point, and it comes from four things:
   * A speaker or pitch is set up once and frozen, so going back to it costs a
     restore instead of the half second the board spends rebuilding a voice.
 
+A message is one utterance to the board, from its first word to its last.
+Orca asks for a mark in front of every word, and those go into the text as
+DECtalk's own index marks; ending the utterance at each mark, which this did
+until 0.8.2, makes every word a sentence of its own.  See in_parts() for the
+marks, and Message for the silence at the end.
+
 speech-dispatcher starts every module it knows about when it starts, so the
 card is not loaded until this module is first asked to speak: about a tenth
 of a second once, instead of forty megabytes for every release all the time.
@@ -29,13 +35,17 @@ of a second once, instead of forty megabytes for every release all the time.
 The protocol is the one in speech-dispatcher's src/modules/module_process.c.
 """
 
+import fcntl
 import os
 import re
 import sys
+import termios
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from html import unescape
+from itertools import islice
 from queue import Queue
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -66,6 +76,23 @@ PUNCT = {"none": "none", "some": "some", "most": "some", "all": "all"}
 REST_CACHE = 16
 WARM_UP_TEXT = "Testing the board, one, two, three."
 VT = "\x0b"
+# The silence left at the end of a message, in seconds, and the most that is
+# left of it when the message ends a sentence; see Message.
+TAIL = 0.05
+SENTENCE_TAIL = 0.45
+# Silence is only held back while the server has this much left to play.
+AHEAD = 0.1
+# What the speech processor puts out when it is silent, and how far from it is
+# still silence: a thousandth of full scale.
+SILENCE = -127
+NEAR = 32
+# The server's own marks, at the ends of the sentences.  It pauses at one of
+# them, and goes on from there.
+SERVER_MARK = "__spd_"
+# The longest piece of sound handed over at once, in bytes: as long as the
+# longest that Engine.speak() makes.  The server reads a second ahead of what
+# it plays and a piece more, and it cannot pause at a mark it has read before.
+PIECE = 3200
 
 # --------------------------------------------------------------------- output
 _out = sys.stdout.buffer
@@ -96,6 +123,16 @@ def audio_message(pcm, rate):
             % (rate, len(pcm) // 2)) + body + b"\n705 AUDIO\n"
 
 
+def unread():
+    """How many bytes written to the server it has not read yet."""
+    n = array("i", [0])
+    try:
+        fcntl.ioctl(_out.fileno(), termios.FIONREAD, n)
+    except OSError:
+        return 0
+    return n[0]
+
+
 def log(msg):
     try:
         sys.stderr.write("sd_dtpc1: %s\n" % msg)
@@ -104,41 +141,88 @@ def log(msg):
         pass
 
 
-# ----------------------------------------------------------------------- SSML
+# ----------------------------------------------------------------------- text
 _TAG = re.compile(r"<[^>]*>")
 _MARK = re.compile(r"""<mark\s+name\s*=\s*(?:"([^"]*)"|'([^']*)')\s*/?>""", re.I)
+# Stands where a mark is while the text is made ready.  A private character,
+# so no text has a use for it.
+SPOT = "\ue0fe"
 
 
 def parse_ssml(data):
-    """[(text, [marks after it])] from what the server sends.
+    """(text, marks) from what the server sends: the text with a SPOT for every
+    <mark/>, and the names of the marks in the same order.
 
-    The server wraps every message in <speak> and puts <mark/> where a client
-    asked for an index.  Everything but marks is dropped, and entities are
-    turned back into characters.
+    The server wraps every message in <speak> and adds a mark of its own after
+    every sentence.  Orca puts one in front of every word.  Everything else in
+    angle brackets is dropped, and entities are turned back into characters.
     """
-    segments = []
-    pos = 0
+    pieces, marks, pos = [], [], 0
     for m in _MARK.finditer(data):
-        text = unescape(_TAG.sub("", data[pos:m.start()]))
-        name = m.group(1) if m.group(1) is not None else m.group(2)
-        if segments and not text.strip():
-            segments[-1][1].append(name)
-        else:
-            segments.append([text, [name]])
+        pieces.append(data[pos:m.start()])
+        marks.append(m.group(1) if m.group(1) is not None else m.group(2))
         pos = m.end()
-    tail = unescape(_TAG.sub("", data[pos:]))
-    if tail.strip() or not segments:
-        segments.append([tail, []])
-    return segments
+    pieces.append(data[pos:])
+    return SPOT.join(unescape(_TAG.sub("", piece)).replace(SPOT, " ")
+                     for piece in pieces), marks
 
 
 def dectalk_text(text):
-    """Text that DECtalk reads as text: "[:" would open a command, and the
-    board takes Latin-1."""
-    text = " ".join(text.split()).translate(_PLAIN)
+    """Text in characters that DECtalk has: the board takes Latin-1."""
+    text = text.translate(_PLAIN)
     if any(ord(c) > 255 for c in text):
-        text = "".join(c if ord(c) < 256 else _latin(c) for c in text)
-    return text.replace("[:", "[ :")
+        text = "".join(c if ord(c) < 256 or c == SPOT else _latin(c)
+                       for c in text)
+    return text
+
+
+def may_mark(last, word):
+    """Can a mark go in front of this word, behind the character `last`?
+
+    DECtalk reads some things across the space in front of them.  With a
+    command in between, "$5.20", a loose dash and the groups of a phone number
+    are said differently.
+    """
+    c = word[0]
+    return ((c.isalnum() or c in "\"'([")
+            and not (c.isdigit() and last.isdigit()))
+
+
+def in_parts(text, marks):
+    """The text cut at its marks, for Engine.speak_parts().
+
+    Gives (parts, names, rest).  names[k] are the marks to report when
+    parts[k] begins, rest the ones to report behind the last sound.  Without
+    a word in it the text is the one empty part.
+
+    A mark goes in front of a word.  One that is in a word or behind it, as
+    the server's own are, or in front of a word that cannot have one, waits
+    for the next word that can: it is reported a word late, and the speech is
+    what it would be without it.
+    """
+    parts, names, waiting = [""], [[]], []
+    marks = iter(marks)
+    last = ""
+    for word in text.split():
+        inner = word.lstrip(SPOT)
+        waiting.extend(islice(marks, len(word) - len(inner)))
+        # "[:" would open a command.
+        word = inner.replace(SPOT, "").replace("[:", "[ :")
+        if word:
+            if waiting and (not last or may_mark(last, word)):
+                if last:
+                    parts.append("")
+                    names.append([])
+                names[-1].extend(waiting)
+                waiting = []
+            parts[-1] += word + " "
+            last = word[-1]
+        waiting.extend(islice(marks, inner.count(SPOT)))
+    return parts, names, waiting
+
+
+def ends_sentence(text):
+    return text.rstrip(" \"')]}\xbb\xab")[-1:] in (".", "?", "!")
 
 
 _PLAIN = str.maketrans({
@@ -155,6 +239,124 @@ def _latin(c):
     import unicodedata
     base = unicodedata.normalize("NFKD", c).encode("latin1", "ignore")
     return base.decode("latin1") or " "
+
+
+# ------------------------------------------------------------------- message
+class Message(object):
+    """The sound and the marks of one message, on their way to the server.
+
+    The server asks for the next message when it has played this one to the
+    end, with the silence behind it.  Screen readers cut what they say into
+    messages: Cthulhu sends "Save", "button" and "1 of 3" as three.  DECtalk
+    4.5 and 4.6 end every message as they end a sentence, with four tenths of
+    a second of nothing, in German with a whole second, and that sounds as if
+    they could only say one word at a time.
+
+    DECtalk up to 4.2 pauses like that after a full stop, a question mark or
+    an exclamation mark, and otherwise stops after a twentieth of a second.
+    Here every release does, and none pauses longer than the American ones do
+    at their normal speed: Orca puts a full stop behind each of its pieces.
+    Silence is held back until something follows it, and what is still held
+    at the end is cut to TAIL or SENTENCE_TAIL.
+    """
+
+    def __init__(self, module, gen, scale, rate):
+        self.module = module
+        self.gen = gen
+        self.scale = scale
+        self.rate = rate
+        self.held = b""         # silence, not handed over yet
+        self.sent = 0           # samples handed over
+        self.began = None       # when the first of them was
+        self.written = 0        # bytes written, marks and all
+        self.pause_at = None    # where in them the last SERVER_MARK is
+
+    # Each of these is False once the message is not wanted any more.
+    def write(self, data, server_mark=False):
+        """Write to the server, and stop here if it has what it needs to pause.
+
+        It pauses at the first of its own marks that it reads after it asked
+        for a pause.  If it gets none, it plays what it has and takes that for
+        the whole message, and the rest is lost.
+        """
+        module = self.module
+        with _out_lock:
+            if module.stale(self.gen):
+                return False
+            asked = module.pause_asked
+            if server_mark:
+                self.pause_at = self.written
+            _out.write(data)
+            _out.flush()
+            self.written += len(data)
+            if module.pause_asked and self.pause_at is not None and (
+                    (asked and server_mark)
+                    or self.pause_at >= self.written - unread()):
+                module.pause_here(self.gen)
+                return False
+        return True
+
+    def put(self, pcm):
+        if not pcm:
+            return True
+        if self.began is None:
+            self.began = time.monotonic()
+        self.sent += len(pcm) // 2
+        if self.scale < 0.999:
+            pcm = scaled(pcm, self.scale)
+        return all(self.write(audio_message(pcm[at:at + PIECE], self.rate))
+                   for at in range(0, len(pcm), PIECE))
+
+    def sound(self, pcm):
+        end = len(pcm) - silence_after(pcm)
+        if end:
+            pcm = self.held + pcm
+            end += len(self.held)
+            self.held = pcm[end:]
+            if not self.put(pcm[:end]):
+                return False
+        else:
+            self.held += pcm
+        # The silence in the middle of a message has to be there in time too,
+        # so on a slow computer it is handed over before it is known whether
+        # anything follows.
+        if self.held:
+            played = time.monotonic() - self.began if self.sent else 0.0
+            missing = AHEAD - (self.sent / self.rate - played)
+            if missing > 0:
+                n = int((missing + AHEAD) * self.rate) * 2
+                now, self.held = self.held[:n], self.held[n:]
+                return self.put(now)
+        return True
+
+    def marks(self, names):
+        """These marks are reached.  What is held is in front of them."""
+        if not names:
+            return True
+        now, self.held = self.held, b""
+        return self.put(now) and all(
+            self.write(("700-%s\n700 INDEX MARK\n" % name)
+                       .encode("utf-8", "replace"),
+                       name.startswith(SERVER_MARK))
+            for name in names)
+
+    def end(self, sentence):
+        now, self.held = self.held, b""
+        tail = SENTENCE_TAIL if sentence else TAIL
+        return self.put(now[:int(tail * self.rate) * 2])
+
+
+def silence_after(pcm):
+    """How many bytes at the end of this piece are silence."""
+    samples = array("h", pcm)
+    n = len(samples)
+    while n and -NEAR <= samples[n - 1] - SILENCE <= NEAR:
+        n -= 1
+    return len(pcm) - 2 * n
+
+
+def scaled(pcm, factor):
+    return array("h", (int(v * factor) for v in array("h", pcm))).tobytes()
 
 
 # -------------------------------------------------------------------- module
@@ -289,6 +491,10 @@ class Module(object):
                 state = self.engine.bake("".join(c for _k, c in setup),
                                          abort=abort)
                 if state is None:
+                    # The board is back in the state it was resting at, and
+                    # without the speed and the rest it had been given since.
+                    self.board = self.rested(self.rest_key or ())
+                    self.dirty = False
                     return False
                 self.rest[key] = state
                 while len(self.rest) > REST_CACHE:
@@ -320,11 +526,21 @@ class Module(object):
                 gen = self.gen
         self.jobs.put((gen, kind, data, dict(self.settings)))
 
-    def stop(self, pause=False):
+    def stop(self):
         with self.lock:
             if self.speaking:
                 self.gen += 1
-                self.pause_asked = pause
+                self.pause_asked = False
+
+    def pause(self):
+        """Go on to the end of the sentence and stop there."""
+        with self.lock:
+            self.pause_asked = self.speaking and self.gen == self.speaking_gen
+
+    def pause_here(self, gen):
+        with self.lock:
+            if self.pause_asked and self.gen == gen:
+                self.gen += 1
 
     def finish(self, gen, stopped_kind=None):
         """Exactly one of END, STOP or PAUSE per message, and only while the
@@ -371,52 +587,42 @@ class Module(object):
         if kind == "SOUND_ICON":
             return
         self.load()
-        E = self.E
-        spelling = False
         if kind == "CHAR":
-            segments = [[data if data != "space" else " ", []]]
-            spelling = True
+            text, marks = data if data != "space" else " ", []
         elif kind == "KEY":
-            segments = [[data.replace("_", " "), []]]
+            text, marks = data.replace("_", " "), []
         else:
-            segments = parse_ssml(data)
+            text, marks = parse_ssml(data)
         abort = lambda: self.gen != gen     # noqa: E731
         if not self.ready(self.voice_setup(s), abort=abort):
             return
-        scale = self.volume(s)
-        rate = E.SAMPLE_RATE
-        for text, marks in segments:
+        message = Message(self, gen, self.volume(s), self.E.SAMPLE_RATE)
+        parts, names, rest = in_parts(dectalk_text(text), marks)
+        if not message.marks(names[0]):
+            return
+        if parts[0]:
+            sentence = kind == "TEXT" and ends_sentence(parts[-1])
+            parts[0] = self.prefix(s, kind == "CHAR") + parts[0]
+            parts[-1] = parts[-1].rstrip() + VT
+            self.dirty = True
+            told = 0
+            for item in self.engine.speak_parts(parts, abort=abort):
+                if isinstance(item, int):
+                    reached = names[told + 1:item + 1]
+                    told = item
+                    ok = message.marks([n for part in reached for n in part])
+                else:
+                    ok = message.sound(item)
+                if not ok:
+                    return
             if self.stale(gen):
                 return
-            text = dectalk_text(text)
-            if text:
-                payload = self.prefix(s, spelling) + text + VT
-                self.dirty = True
-                for pcm in self.engine.speak(payload, abort=abort):
-                    if scale < 0.999:
-                        pcm = scaled(pcm, scale)
-                    msg = audio_message(pcm, rate)
-                    with _out_lock:
-                        if self.stale(gen):
-                            return
-                        _out.write(msg)
-                        _out.flush()
-                if self.stale(gen):
-                    return
-                # Finished cleanly: the board is where the prefix left it.
-                self.dirty = False
-            for name in marks:
-                with _out_lock:
-                    if self.stale(gen):
-                        return
-                    send_locked("700-%s" % name, "700 INDEX MARK")
-
-
-def scaled(pcm, factor):
-    import array
-    a = array.array("h")
-    a.frombytes(pcm)
-    return array.array("h", (int(v * factor) for v in a)).tobytes()
+            # Finished cleanly: the board is where the prefix left it.
+            self.dirty = False
+            rest = [n for part in names[told + 1:] for n in part] + rest
+            if not message.end(sentence):
+                return
+        message.marks(rest)
 
 
 # ------------------------------------------------------------- configuration
@@ -494,7 +700,7 @@ def main(argv):
         elif cmd == "STOP":
             module.stop()
         elif cmd == "PAUSE":
-            module.stop(pause=True)
+            module.pause()
         elif cmd.startswith("LIST VOICES"):
             send(*(["200-" + v for v in voices_for(firmware)]
                    + ["200 OK VOICE LIST SENT"]))

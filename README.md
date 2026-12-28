@@ -16,7 +16,7 @@ See `dtpc1/doc/en/readme.html` for everything it does.
 
 To make an installable package, zip the contents of the `dtpc1` folder:
 
-    cd dtpc1 && zip -r ../dtpc1-0.8.2.nvda-addon . -x '*__pycache__*'
+    cd dtpc1 && zip -r ../dtpc1-0.8.3.nvda-addon . -x '*__pycache__*'
 
 A ready-made package is attached to each GitHub release.
 
@@ -37,6 +37,30 @@ Build a self-contained folder, then build it with Nix:
 
 Add the lines in `speechd-addmodule.txt` to your speechd.conf, and point
 speech-dispatcher at the package's module and configuration folders.
+
+A message is spoken as one utterance, also with the mark that Orca puts in
+front of every word. A pause goes on to the end of the sentence, so that
+speaking can be resumed at the next one.
+
+## Changes
+
+0.8.3, the add-on and the modules:
+
+- No more squealing or broken voices in the 4.6 releases. Loud sounds were
+  more than the speech processor's sixteen-bit numbers hold, and wrapped.
+- Betty, Kit, Ursula, Rita and Wendy are no longer harsh in the 4.6 Spanish,
+  Latin American Spanish and German releases.
+
+0.8.3, the speech-dispatcher modules:
+
+- Orca no longer gets one word at a time. Every word was an utterance of its
+  own, with a pause of about half a second behind it.
+- Messages that follow each other, as Cthulhu sends them, no longer have half
+  a second of silence between them, in German a whole second.
+- After a pause, speech goes on with the next sentence. Before, the rest of
+  the text could be lost.
+- A stop while a voice is set up for the very first time no longer changes the
+  speed of what is said next.
 
 ## Author
 

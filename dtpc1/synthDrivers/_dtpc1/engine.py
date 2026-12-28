@@ -16,13 +16,14 @@ import os
 import pickle
 import struct
 import zlib
+from collections import deque
 from time import monotonic as _now
 
 from . import card as cardmod
 from . import voicecache
 from .card import Card
 from .host import Host, CMD_FLUSH_SPEECH
-from .spc import SAMPLE_RATE, Spc
+from .spc import FRAME_SAMPLES, SAMPLE_RATE, Spc
 from .tms import TMS, load_rom as load_dsp_rom
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,6 +78,46 @@ SEND_TRIES = max(50, SEND_CYCLES // PUMP)
 # DECtalk's "speak what you have".
 VT = chr(11)
 
+# DIGITAL's mistake in the German and the three Spanish releases of 4.6, put
+# right in the card's memory when the release is loaded.
+#
+# The kernel works out the level of the voice from a base and two adjustments,
+# at 260h and 262h.  The second cell is also used for something else while a
+# sound is set up: it is left holding a resonance, about 1200.  The code for
+# the men sets it to zero before it is used as a level.  The code for the
+# women and the child sets only the first one, so their level comes out as
+# 1200 to 2700, where 87 is the most there is, and the speech processor looks
+# that up far behind its table of levels, in its own program.  That is the
+# harsh, broken voice of Betty, Kit, Ursula, Rita and Wendy.
+#
+# Both do the same thing in the same 24 bytes, the second also clears 262h:
+#
+#     if (x > 5) level1 = 0; else level1 = 6 - x;
+#     level1 = max(6 - x, 0); level2 = 0;
+#
+# The first is found in other releases too, in places where it is right, so
+# this goes by release and address, and only over exactly these bytes.
+VOICING = bytes.fromhex("837efa05 7f0c b80600 2b46fa 89856002 eb06"
+                        " c78560020000")
+VOICING_FIXED = bytes.fromhex("b80600 2b46fa 7d02 33c0 89856002 33c0"
+                              " 89856202 90909090")
+VOICING_AT = {"46_gr": 0x28C8C, "46_sp": 0xCADF4, "46_la": 0xCADB4,
+              "46_nws_la": 0xCADB4}
+
+# Where each kernel keeps the number of the last index mark it has reached.
+# "[:index mark 7]", or "[:i m 7]" for short, in front of a word is a mark: when
+# it has sent the last frame before that word, the kernel puts 7 here and
+# writes its status word.
+LAST_INDEX = {
+    "40": 0x4736, "41": 0x4776, "41c": 0x4776, "42b": 0x4BA6, "42bb": 0x5776,
+    "42c": 0x5928, "42cd": 0x5928, "45_US": 0x55A2, "45_NWS_US": 0x56E2,
+    "46_us": 0x55C8, "46_uk": 0x55C8, "46_sp": 0x55C8, "46_la": 0x55C8,
+    "46_gr": 0x55C8, "46_nws_us": 0x5798, "46_nws_la": 0x5798,
+}
+# Marks are numbered 1 to this and round again.  Two digits, because every
+# character costs the kernel time before the first sound.
+MARKS = 99
+
 
 class _Sink(object):
     """Stands in for the speech processor's parameter port."""
@@ -127,12 +168,19 @@ class Engine(object):
         self.reset(newcode=True)
 
     def image(self, firmware, files=None):
-        """The release as it came off DT_LOAD, unpacked once and kept."""
+        """The release as it came off DT_LOAD, unpacked once and kept, with
+        the one mistake that spoils a voice put right (VOICING, above)."""
         state = self._images.get(firmware)
         if state is None:
             files = files or firmware_files()
             with open(files[firmware], "rb") as f:
                 state = pickle.loads(zlib.decompress(f.read()))
+            at = VOICING_AT.get(firmware)
+            if at is not None:
+                ram = state["card"]["ram"]
+                end = at + len(VOICING)
+                if ram[at:end] == VOICING:
+                    state["card"]["ram"] = ram[:at] + VOICING_FIXED + ram[end:]
             self._images[firmware] = state
         return state
 
@@ -345,6 +393,62 @@ class Engine(object):
                 yield emit()
         if buf:
             yield emit()
+
+    def speak_parts(self, parts, abort=None):
+        """speak() a text that comes in parts, and say when each part begins.
+
+        Yields the samples as speak() does and, just in front of the first
+        sample of parts[k], the number k, for every k from 1.  A part that the
+        board never reported is passed over: the next number is then higher
+        by more than one.
+
+        The text is one utterance to the board, however many parts it has.
+        Speaking the parts one by one instead makes each of them a sentence of
+        its own, with a sentence's melody and the pause after it, and where
+        the parts are words that is one word at a time.
+        """
+        if len(parts) < 2:
+            for pcm in self.speak("".join(parts), abort):
+                yield pcm
+            return
+        card = self.card
+        cell = LAST_INDEX[self.firmware]
+        # The number the kernel has now stays there until another mark is
+        # reached, so the first of these must not be the same.
+        last = first = card._rw(cell)
+        text = parts[0] + "".join(
+            "[:i m %d]%s" % ((first + k) % MARKS + 1, part)
+            for k, part in enumerate(parts[1:]))
+        reached = deque()           # (where in the sound, in bytes; part)
+        part = 0
+
+        def status(_value):
+            nonlocal last, part
+            number = card._rw(cell)
+            if number != last:
+                part += (number - last) % MARKS
+                last = number
+                reached.append((card.frames * FRAME_SAMPLES * 2, part))
+
+        card.frames = 0
+        before, card.on_status = card.on_status, status
+        done = 0
+        try:
+            for pcm in self.speak(text, abort):
+                start = 0
+                while reached and reached[0][0] <= done + len(pcm):
+                    at, k = reached.popleft()
+                    if at - done > start:
+                        yield pcm[start:at - done]
+                        start = at - done
+                    yield k
+                if start < len(pcm):
+                    yield pcm[start:]
+                done += len(pcm)
+            while reached:
+                yield reached.popleft()[1]
+        finally:
+            card.on_status = before
 
     flush = reset
 

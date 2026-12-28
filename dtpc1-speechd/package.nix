@@ -7,7 +7,7 @@
 
 stdenvNoCC.mkDerivation {
   pname = "dtpc1-speechd";
-  version = "0.8.2";
+  version = "0.8.3";
   src = lib.cleanSource ./.;
 
   dontBuild = true;

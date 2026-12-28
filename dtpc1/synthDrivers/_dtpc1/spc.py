@@ -88,6 +88,27 @@ The output FIFO and its 10 kHz interrupt are skipped.  They exist to pace the
 chip against a DAC and nothing here is being paced; samples come out of `out`
 in the order the DAC would have seen them.
 
+ONE THING HERE IS NOT WHAT THE CHIP DOES, on purpose.  From the three-tap
+filter at 4C1h to the last subtraction before the DAC, the chip cuts every
+result to sixteen bits, and a result that does not fit wraps: a little too loud
+comes back as very loud, with the wrong sign.  Inside a resonator that feeds on
+itself, and what is heard is a high squeal over a broken voice.  The software
+up to 4.5 does not get there, but for a few places in the 4.5 news release at
+the very highest pitch.  4.6 raised the early gains -- Frank's first from 63 to
+74, Wendy's second from 62 to 71 -- and then Frank, Wendy, Betty and Ursula go
+over at any pitch.  So here those values are as wide as they need to be, and a
+sample is cut to size once, at the very end, in `engine._pack`, where it is
+held at the limit instead of wrapping.  A voice that always fitted is not
+touched: while nothing leaves sixteen bits, the two ways of working give the
+same numbers.  What the interpreter in `tms.py` does is still what the chip
+does, wrap and all.
+
+A delay cell that does not fit has to survive in the data memory from one call
+to the next, so it is left there with WIDE added, which a word of the chip's
+own can never be.  WIDE is a multiple of 65536, so whatever masks the cell to
+sixteen bits, as the interpreter does with every cell it reads, sees the word
+the chip would have had.
+
 None of the above is taken on trust.  `work/spcbench.py` renders both captured
 streams through an interpreter of the ROM and requires every sample to be
 identical; `work/review_resume.py` and `work/verify_frameloop_resume.py` render
@@ -134,6 +155,10 @@ FRAME_SAMPLES = 64           # 108h counts 40h samples before the next frame
 # the life of the process, and the add-on already keeps about a megabyte per
 # frozen firmware board.
 _SGN = list(range(0x8000)) + list(range(-0x8000, 0))
+
+# What marks a delay cell of the tract that is wider than the chip's sixteen
+# bits; see the top of this file.
+WIDE = 1 << 48
 
 
 def _s16(v):
@@ -280,29 +305,12 @@ class Spc(object):
             t44 = sgn[ram[0x44]]
             fc = ram[0x27]
 
-            c0z2 = sgn[ram[0x41]]
-            c0z1 = sgn[ram[0x40]]
-            c1z2 = sgn[ram[0x3F]]
-            c1z1 = sgn[ram[0x3E]]
-            c2z2 = sgn[ram[0x3D]]
-            c2z1 = sgn[ram[0x3C]]
-            c3z2 = sgn[ram[0x3B]]
-            c3z1 = sgn[ram[0x3A]]
-            c4z2 = sgn[ram[0x39]]
-            c4z1 = sgn[ram[0x38]]
-            c5z2 = sgn[ram[0x37]]
-            c5z1 = sgn[ram[0x36]]
-
-            p0z2 = sgn[ram[0x35]]
-            p0z1 = sgn[ram[0x34]]
-            p1z2 = sgn[ram[0x33]]
-            p1z1 = sgn[ram[0x32]]
-            p2z2 = sgn[ram[0x31]]
-            p2z1 = sgn[ram[0x30]]
-            p3z2 = sgn[ram[0x2F]]
-            p3z1 = sgn[ram[0x2E]]
-            p4z2 = sgn[ram[0x2D]]
-            p4z1 = sgn[ram[0x2C]]
+            # The delay lines of the tract, 41h down to 2Ch.
+            (c0z2, c0z1, c1z2, c1z1, c2z2, c2z1,
+             c3z2, c3z1, c4z2, c4z1, c5z2, c5z1,
+             p0z2, p0z1, p1z2, p1z1, p2z2, p2z1,
+             p3z2, p3z1, p4z2, p4z1) = [
+                sgn[v] if v < 0x10000 else v - WIDE for v in ram[0x41:0x2B:-1]]
 
             cnt = 0
             stop = 0
@@ -409,60 +417,61 @@ class Spc(object):
                 src = sgn[(acc >> 15) & 0xFFFF]
                 r42 = src
 
-                # 4C1h: three-tap filter over the source
+                # 4C1h: three-tap filter over the source.  From here to the
+                # last subtraction nothing is cut to sixteen bits, where the
+                # chip would cut everything: that is the squeal, and the top
+                # of this file says why.
                 acc = t44 * k68 + t43 * k67 + src * k66
                 t44 = t43
                 t43 = src
-                x = sgn[(acc >> 12) & 0xFFFF]
+                x = acc >> 12
 
                 # Six cascade resonators, written out rather than walked with a
                 # pair of moving pointers: the addresses are fixed in the ROM,
                 # so making them names costs nothing.  The ROM's rounding step
                 # sits between the first product and the second, so it tests
-                # that product's sign alone; a product of two sixteen-bit
-                # operands cannot leave the accumulator's range, so no masking
-                # is owed before the test.
+                # that product's sign alone.
                 acc = c0z2 * c0b2
                 if acc <= 0:
                     acc += 8192
                 acc += c0z1 * c0b1 + x * c0b0
                 c0z2 = c0z1
-                x = c0z1 = sgn[(acc >> 12) & 0xFFFF]
+                x = c0z1 = acc >> 12
 
                 acc = c1z2 * c1b2
                 if acc <= 0:
                     acc += 8192
                 acc += c1z1 * c1b1 + x * c1b0
                 c1z2 = c1z1
-                x = c1z1 = sgn[(acc >> 12) & 0xFFFF]
+                x = c1z1 = acc >> 12
 
                 acc = c2z2 * c2b2
                 if acc <= 0:
                     acc += 8192
                 acc += c2z1 * c2b1 + x * c2b0
                 c2z2 = c2z1
-                x = c2z1 = sgn[(acc >> 12) & 0xFFFF]
+                x = c2z1 = acc >> 12
 
                 acc = c3z2 * c3b2
                 if acc <= 0:
                     acc += 8192
                 acc += c3z1 * c3b1 + x * c3b0
                 c3z2 = c3z1
-                x = c3z1 = sgn[(acc >> 12) & 0xFFFF]
+                x = c3z1 = acc >> 12
 
                 acc = c4z2 * c4b2
                 if acc <= 0:
                     acc += 8192
                 acc += c4z1 * c4b1 + x * c4b0
                 c4z2 = c4z1
-                x = c4z1 = sgn[(acc >> 12) & 0xFFFF]
+                x = c4z1 = acc >> 12
 
                 acc = c5z2 * c5b2
                 if acc <= 0:
                     acc += 8192
                 acc += c5z1 * c5b1 + x * c5b0
                 c5z2 = c5z1
-                x = c5z1 = sgn[(acc >> 12) & 0xFFFF]
+                x = c5z1 = acc >> 12
 
                 # 519h: squelch a cascade output that has gone quiet.  7Dh is
                 # only ever a one or a zero here, but the ROM may have left
@@ -477,46 +486,45 @@ class Spc(object):
                 if p0z2 or p0z1 or p0nz:
                     acc = p0z2 * p0b2 + p0z1 * p0b1 + ns * p0b0
                     p0z2 = p0z1
-                    p0z1 = sgn[(acc >> 12) & 0xFFFF]
-                    x = sgn[(p0z1 - x) & 0xFFFF]
+                    p0z1 = acc >> 12
+                    x = p0z1 - x
                 else:
-                    x = sgn[-x & 0xFFFF]
+                    x = -x
 
                 if p1z2 or p1z1 or p1nz:
                     acc = p1z2 * p1b2 + p1z1 * p1b1 + ns * p1b0
                     p1z2 = p1z1
-                    p1z1 = sgn[(acc >> 12) & 0xFFFF]
-                    x = sgn[(p1z1 - x) & 0xFFFF]
+                    p1z1 = acc >> 12
+                    x = p1z1 - x
                 else:
-                    x = sgn[-x & 0xFFFF]
+                    x = -x
 
                 if p2z2 or p2z1 or p2nz:
                     acc = p2z2 * p2b2 + p2z1 * p2b1 + ns * p2b0
                     p2z2 = p2z1
-                    p2z1 = sgn[(acc >> 12) & 0xFFFF]
-                    x = sgn[(p2z1 - x) & 0xFFFF]
+                    p2z1 = acc >> 12
+                    x = p2z1 - x
                 else:
-                    x = sgn[-x & 0xFFFF]
+                    x = -x
 
                 if p3z2 or p3z1 or p3nz:
                     acc = p3z2 * p3b2 + p3z1 * p3b1 + ns * p3b0
                     p3z2 = p3z1
-                    p3z1 = sgn[(acc >> 12) & 0xFFFF]
-                    x = sgn[(p3z1 - x) & 0xFFFF]
+                    p3z1 = acc >> 12
+                    x = p3z1 - x
                 else:
-                    x = sgn[-x & 0xFFFF]
+                    x = -x
 
                 if p4z2 or p4z1 or p4nz:
                     acc = p4z2 * p4b2 + p4z1 * p4b1 + ns * p4b0
                     p4z2 = p4z1
-                    p4z1 = sgn[(acc >> 12) & 0xFFFF]
-                    x = sgn[(p4z1 - x) & 0xFFFF]
+                    p4z1 = acc >> 12
+                    x = p4z1 - x
                 else:
-                    x = sgn[-x & 0xFFFF]
+                    x = -x
 
-                x = (x - sgn[(k14 * ns >> 15) & 0xFFFF]) & 0xFFFF
-                ram[0x0E] = x
-                x = sgn[x]
+                x -= sgn[(k14 * ns >> 15) & 0xFFFF]
+                ram[0x0E] = x & 0xFFFF
 
                 # 60Ah without the FIFO: mix in the digitised path and emit.
                 # Both arms of 629h add the same two words with the same shift,
@@ -567,10 +575,11 @@ class Spc(object):
                 y = x + sgn[ram[ar1]]
                 ar1 = (ar1 - 1) & 0xFF
                 ram[0xC2] = ar1
+                # Not cut to size here: `engine._pack` holds it at the limit.
                 if kC3:
-                    out_append(sgn[(y >> 1) & 0xFFFF])
+                    out_append(y >> 1)
                 else:
-                    out_append(sgn[(y + 1) & 0xFFFF])
+                    out_append(y + 1)
                 if ar1 == 0x80:
                     ram[0xC5] = 1
                     ram[0xC2] = kC1
@@ -612,28 +621,12 @@ class Spc(object):
             ram[0x43] = t43 & 0xFFFF
             ram[0x44] = t44 & 0xFFFF
             ram[0x27] = fc
-            ram[0x41] = c0z2 & 0xFFFF
-            ram[0x40] = c0z1 & 0xFFFF
-            ram[0x3F] = c1z2 & 0xFFFF
-            ram[0x3E] = c1z1 & 0xFFFF
-            ram[0x3D] = c2z2 & 0xFFFF
-            ram[0x3C] = c2z1 & 0xFFFF
-            ram[0x3B] = c3z2 & 0xFFFF
-            ram[0x3A] = c3z1 & 0xFFFF
-            ram[0x39] = c4z2 & 0xFFFF
-            ram[0x38] = c4z1 & 0xFFFF
-            ram[0x37] = c5z2 & 0xFFFF
-            ram[0x36] = c5z1 & 0xFFFF
-            ram[0x35] = p0z2 & 0xFFFF
-            ram[0x34] = p0z1 & 0xFFFF
-            ram[0x33] = p1z2 & 0xFFFF
-            ram[0x32] = p1z1 & 0xFFFF
-            ram[0x31] = p2z2 & 0xFFFF
-            ram[0x30] = p2z1 & 0xFFFF
-            ram[0x2F] = p3z2 & 0xFFFF
-            ram[0x2E] = p3z1 & 0xFFFF
-            ram[0x2D] = p4z2 & 0xFFFF
-            ram[0x2C] = p4z1 & 0xFFFF
+            ram[0x41:0x2B:-1] = [
+                v & 0xFFFF if -0x8000 <= v < 0x8000 else v + WIDE
+                for v in (c0z2, c0z1, c1z2, c1z1, c2z2, c2z1,
+                          c3z2, c3z1, c4z2, c4z1, c5z2, c5z1,
+                          p0z2, p0z1, p1z2, p1z1, p2z2, p2z1,
+                          p3z2, p3z1, p4z2, p4z1)]
             m.pc = nextpc
             m.acc = 0
             if stop == 2:

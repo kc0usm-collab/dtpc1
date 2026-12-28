@@ -98,16 +98,35 @@ while nothing is being said, and gives way at once to anything that is.</li>
 are kept, about a quarter of a megabyte each.</li>
 </ul>
 
-<p>The sound is exactly what it was: every firmware release was checked sample
+<p>None of this changes the sound: every firmware release was checked sample
 for sample against the 0.8.1 add-on after each of these changes.</p>
+
+<h2>What 0.8.3 puts right</h2>
+
+<ul>
+<li>The squeal is gone. The 4.6 releases drive the speech processor harder than
+the earlier ones do, and in some voices, such as the American Frank, Wendy,
+Betty and Ursula, a loud sound was more than its sixteen-bit numbers hold. Such
+a number wraps, from very loud one way to very loud the other, and the filters
+turn that into a high squeal over a broken voice. These numbers now have room,
+and what is still too loud at the very end is held at the limit.</li>
+<li>Betty, Kit, Ursula, Rita and Wendy are no longer harsh in the Spanish, Latin
+American Spanish and German releases. DIGITAL's program left an old number of
+another kind in the place of the level of these voices. It is put right in the
+card's memory when one of these releases is loaded.</li>
+</ul>
+
+<p>A voice that had neither fault sounds exactly as it did before, sample for
+sample.</p>
 
 <h2>Notes</h2>
 
 <p>The speech processor is modelled rather than interpreted, because
 interpreting five million of its instructions per second of audio is about a
 hundred times too slow to speak with. The model is checked sample for sample
-against an interpreter of the same ROM, on a real parameter stream, every time
-the add-on is built; if a single sample differed the build would stop.</p>
+against an interpreter of the same ROM, on a real parameter stream. The one
+difference is on purpose: a sound that is too loud for the real speech processor
+squeals there and does not squeal here.</p>
 
 <p>Cancelling speech restores the board to the state the firmware load left it
 in. That takes about six milliseconds and cannot leave the module wedged, which
